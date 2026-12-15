@@ -5,15 +5,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "Fingerprint.h"
+#include <atomic>
 
-#include <android-base/properties.h>
-#include <fingerprint.sysprop.h>
-#include "util/Util.h"
+#include "Fingerprint.h"
 
 #include <android-base/logging.h>
 #include <android-base/properties.h>
 #include <android-base/strings.h>
+#include <android/binder_parcel.h>
+#include <android/binder_parcel_utils.h>
+#include <android/binder_stability.h>
+#include <android/binder_status.h>
+#include <fingerprint.sysprop.h>
+#include "util/Util.h"
 
 using ::android::base::SetProperty;
 
@@ -37,13 +41,104 @@ static const fingerprint_hal_t kModules[] = {
         {"goodix_fod"}, {"goodix_fod6"}, {"jiiov"},   {"silead"}, {"syna"},
 };
 
+constexpr transaction_code_t kOplusSendFingerprintCmd = 0x3fb;
+constexpr transaction_code_t kOplusExtTransaction = 0x3fc;
+constexpr int32_t kOplusCmdGetEnrollmentTotalTimes = 0x3f2;
+
+bool isOplusSystem() {
+    static const bool kIsOplus = []() {
+        return !::android::base::GetProperty("ro.build.version.oplusrom", "").empty() ||
+               !::android::base::GetProperty("ro.oplus.os_type", "").empty() ||
+               ::android::base::GetProperty("vendor.fingerprint.aidl.support", "") == "1";
+    }();
+    return kIsOplus;
+}
+
+binder_status_t onOplusTransact(AIBinder* binder, transaction_code_t code, const AParcel* in,
+                                AParcel* out) {
+    if (code == kOplusSendFingerprintCmd) {
+        int32_t cmdId = 0;
+        AParcel_readInt32(in, &cmdId);
+        int32_t result = (cmdId == kOplusCmdGetEnrollmentTotalTimes) ? -1 : 0;
+        binder_status_t status = AParcel_writeStatusHeader(out, ndk::ScopedAStatus::ok().get());
+        if (status != STATUS_OK) {
+            return status;
+        }
+        return AParcel_writeInt32(out, result);
+    }
+
+    if (code == kOplusExtTransaction) {
+        binder_status_t status = AParcel_writeStatusHeader(out, ndk::ScopedAStatus::ok().get());
+        if (status != STATUS_OK) {
+            return status;
+        }
+        return AParcel_writeInt32(out, 0);
+    }
+
+    binder_status_t ret = STATUS_UNKNOWN_TRANSACTION;
+    std::shared_ptr<BnFingerprint> impl =
+            std::static_pointer_cast<BnFingerprint>(::ndk::ICInterface::asInterface(binder));
+    if (!impl) {
+        return STATUS_DEAD_OBJECT;
+    }
+
+    switch (code) {
+        case IFingerprint::TRANSACTION_getSensorProps: {
+            std::vector<SensorProps> result;
+            ndk::ScopedAStatus status = impl->getSensorProps(&result);
+            ret = AParcel_writeStatusHeader(out, status.get());
+            if (ret != STATUS_OK || !AStatus_isOk(status.get())) break;
+            ret = ::ndk::AParcel_writeData(out, result);
+            break;
+        }
+        case IFingerprint::TRANSACTION_createSession: {
+            int32_t sensorId = 0;
+            int32_t userId = 0;
+            std::shared_ptr<ISessionCallback> cb;
+            std::shared_ptr<ISession> result;
+
+            ret = ::ndk::AParcel_readData(in, &sensorId);
+            if (ret != STATUS_OK) break;
+            ret = ::ndk::AParcel_readData(in, &userId);
+            if (ret != STATUS_OK) break;
+            ret = ::ndk::AParcel_readData(in, &cb);
+            if (ret != STATUS_OK) break;
+
+            ndk::ScopedAStatus status = impl->createSession(sensorId, userId, cb, &result);
+            ret = AParcel_writeStatusHeader(out, status.get());
+            if (ret != STATUS_OK || !AStatus_isOk(status.get())) break;
+            ret = ::ndk::AParcel_writeData(out, result);
+            break;
+        }
+        case (FIRST_CALL_TRANSACTION + 16777214): {
+            int32_t version = 0;
+            ndk::ScopedAStatus status = impl->getInterfaceVersion(&version);
+            ret = AParcel_writeStatusHeader(out, status.get());
+            if (ret != STATUS_OK || !AStatus_isOk(status.get())) break;
+            ret = ::ndk::AParcel_writeData(out, version);
+            break;
+        }
+        case (FIRST_CALL_TRANSACTION + 16777213): {
+            std::string hash;
+            ndk::ScopedAStatus status = impl->getInterfaceHash(&hash);
+            ret = AParcel_writeStatusHeader(out, status.get());
+            if (ret != STATUS_OK || !AStatus_isOk(status.get())) break;
+            ret = ::ndk::AParcel_writeData(out, hash);
+            break;
+        }
+        default:
+            break;
+    }
+    return ret;
+}
+
 }  // namespace
 
 static const uint16_t kVersion = HARDWARE_MODULE_API_VERSION(2, 1);
-static Fingerprint* sInstance;
+static std::atomic<Fingerprint*> sInstance{nullptr};
 
 Fingerprint::Fingerprint(std::shared_ptr<FingerprintConfig> config) : mConfig(std::move(config)) {
-    sInstance = this;  // keep track of the most recent instance
+    sInstance.store(this, std::memory_order_release);  // keep track of the most recent instance
 
     if (mDevice) {
         ALOGI("fingerprint HAL already opened");
@@ -115,6 +210,8 @@ Fingerprint::Fingerprint(std::shared_ptr<FingerprintConfig> config) : mConfig(st
 
 Fingerprint::~Fingerprint() {
     ALOGV("~Fingerprint()");
+    Fingerprint* expected = this;
+    sInstance.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
     if (mUdfpsHandler) {
         mUdfpsHandlerFactory->destroy(mUdfpsHandler);
     }
@@ -160,6 +257,7 @@ fingerprint_device_t* Fingerprint::openFingerprintHal(const char* class_name,
     auto fp_device = reinterpret_cast<fingerprint_device_t*>(device);
     if (fp_device->set_notify(fp_device, Fingerprint::notify) != 0) {
         ALOGE("Can't register fingerprint module callback");
+        device->close(device);
         return nullptr;
     }
 
@@ -201,12 +299,21 @@ std::vector<SensorLocation> Fingerprint::getSensorLocations() {
 }
 
 void Fingerprint::notify(const fingerprint_msg_t* msg) {
-    Fingerprint* thisPtr = sInstance;
-    if (thisPtr == nullptr || thisPtr->mSession == nullptr || thisPtr->mSession->isClosed()) {
+    Fingerprint* thisPtr = sInstance.load(std::memory_order_acquire);
+    if (thisPtr == nullptr) {
+        ALOGE("Receiving callbacks before Fingerprint instance is created.");
+        return;
+    }
+    std::shared_ptr<Session> session;
+    {
+        std::lock_guard<std::mutex> lock(thisPtr->mSessionMutex);
+        session = thisPtr->mSession;
+    }
+    if (session == nullptr || session->isClosed()) {
         ALOGE("Receiving callbacks before a session is opened.");
         return;
     }
-    thisPtr->mSession->notify(msg);
+    session->notify(msg);
 }
 
 ndk::ScopedAStatus Fingerprint::getSensorProps(std::vector<SensorProps>* out) {
@@ -242,14 +349,41 @@ ndk::ScopedAStatus Fingerprint::getSensorProps(std::vector<SensorProps>* out) {
 ndk::ScopedAStatus Fingerprint::createSession(int32_t /*sensorId*/, int32_t userId,
                                               const std::shared_ptr<ISessionCallback>& cb,
                                               std::shared_ptr<ISession>* out) {
-    CHECK(mSession == nullptr || mSession->isClosed()) << "Open session already exists!";
+    std::shared_ptr<Session> oldSession;
+    {
+        std::lock_guard<std::mutex> lock(mSessionMutex);
+        if (mSession != nullptr && !mSession->isClosed()) {
+            ALOGW("Closing existing open session before creating a new one");
+            oldSession = std::move(mSession);
+        }
+    }
+    if (oldSession != nullptr) {
+        oldSession->close();
+    }
 
-    mSession = SharedRefBase::make<Session>(mDevice, mUdfpsHandler, userId, cb, mLockoutTracker);
-    *out = mSession;
+    std::shared_ptr<Session> session;
+    {
+        std::lock_guard<std::mutex> lock(mSessionMutex);
+        mSession = SharedRefBase::make<Session>(mDevice, mUdfpsHandler, userId, cb,
+                                                mLockoutTracker);
+        session = mSession;
+    }
+    *out = session;
 
-    mSession->linkToDeath(cb->asBinder().get());
+    session->linkToDeath(cb->asBinder().get());
 
     return ndk::ScopedAStatus::ok();
+}
+
+ndk::SpAIBinder Fingerprint::createBinder() {
+    if (!isOplusSystem()) {
+        return BnFingerprint::createBinder();
+    }
+    static AIBinder_Class* clazz =
+            ::ndk::ICInterface::defineClass(IFingerprint::descriptor, onOplusTransact);
+    AIBinder* binder = AIBinder_new(clazz, static_cast<void*>(static_cast<ndk::ICInterface*>(this)));
+    AIBinder_markVintfStability(binder);
+    return ndk::SpAIBinder(binder);
 }
 
 }  // namespace aidl::android::hardware::biometrics::fingerprint

@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <mutex>
+
 #include <aidl/android/hardware/biometrics/fingerprint/BnFingerprint.h>
 
 #include "FingerprintConfig.h"
@@ -31,19 +33,23 @@ class Fingerprint : public BnFingerprint {
                                      const std::shared_ptr<ISessionCallback>& cb,
                                      std::shared_ptr<ISession>* out) override;
 
+  protected:
+    ndk::SpAIBinder createBinder() override;
+
   private:
     fingerprint_device_t* openFingerprintHal(const char* class_name, const char* module_id);
     std::vector<SensorLocation> getSensorLocations();
     static void notify(const fingerprint_msg_t* msg);
 
     std::shared_ptr<FingerprintConfig> mConfig;
+    std::mutex mSessionMutex;
     std::shared_ptr<Session> mSession;
     LockoutTracker mLockoutTracker;
     FingerprintSensorType mSensorType;
 
-    fingerprint_device_t* mDevice;
-    UdfpsHandlerFactory* mUdfpsHandlerFactory;
-    UdfpsHandler* mUdfpsHandler;
+    fingerprint_device_t* mDevice = nullptr;
+    UdfpsHandlerFactory* mUdfpsHandlerFactory = nullptr;
+    UdfpsHandler* mUdfpsHandler = nullptr;
 };
 
 }  // namespace aidl::android::hardware::biometrics::fingerprint

@@ -15,7 +15,7 @@ using ::aidl::android::hardware::biometrics::fingerprint::Fingerprint;
 using ::aidl::android::hardware::biometrics::fingerprint::FingerprintConfig;
 
 int main() {
-    ABinderProcess_setThreadPoolMaxThreadCount(0);
+    ABinderProcess_setThreadPoolMaxThreadCount(4);
 
     std::shared_ptr<FingerprintConfig> config = std::make_shared<FingerprintConfig>();
     config->init();

@@ -23,10 +23,12 @@
 
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <thread>
 
 namespace android {
@@ -45,6 +47,157 @@ typedef V2_0::implementation::ISensorsSubHal*(SensorsHalGetSubHalFunc)(uint32_t*
 typedef V2_1::implementation::ISensorsSubHal*(SensorsHalGetSubHalV2_1Func)(uint32_t*);
 
 static constexpr int32_t kBitsAfterSubHalIndex = 24;
+static constexpr int32_t kVirtualOrientationBaseHandle = 0x7F000001;
+static constexpr int32_t kVirtualLuxAodBaseHandle = 0x7F000002;
+static constexpr V2_1::SensorType kAodSensorType = static_cast<V2_1::SensorType>(33171029);
+static constexpr V2_1::SensorType kLuxAodSensorType = static_cast<V2_1::SensorType>(33171032);
+
+struct VirtualOrientationState {
+    std::mutex mutex;
+    bool valid = false;
+    int32_t rotvHandle = -1;
+    int32_t virtHandle = -1;
+    bool rotvClientEnabled = false;
+    bool orientEnabled = false;
+    bool rotvClientBatched = false;
+    bool orientBatched = false;
+    int64_t rotvClientPeriodNs = 0;
+    int64_t rotvClientLatencyNs = 0;
+    int64_t orientPeriodNs = 0;
+    int64_t orientLatencyNs = 0;
+};
+
+VirtualOrientationState sVirtualOrientation;
+
+bool computeEffectiveRotvBatch(const VirtualOrientationState& s, int32_t pendingHandle,
+                               int64_t* periodNs, int64_t* latencyNs) {
+    bool found = false;
+    auto consider = [&](int64_t p, int64_t l) {
+        if (!found) {
+            *periodNs = p;
+            *latencyNs = l;
+            found = true;
+        } else {
+            *periodNs = std::min(*periodNs, p);
+            *latencyNs = std::min(*latencyNs, l);
+        }
+    };
+    if (s.rotvClientBatched && (s.rotvClientEnabled || pendingHandle == s.rotvHandle)) {
+        consider(s.rotvClientPeriodNs, s.rotvClientLatencyNs);
+    }
+    if (s.orientBatched && (s.orientEnabled || pendingHandle == s.virtHandle)) {
+        consider(s.orientPeriodNs, s.orientLatencyNs);
+    }
+    return found;
+}
+
+V2_1::Event rotvToOrientationEvent(const V2_1::Event& ev, int32_t virtHandle) {
+    const float qx = ev.u.data[0];
+    const float qy = ev.u.data[1];
+    const float qz = ev.u.data[2];
+    float qw = ev.u.data[3];
+    if (qw == 0.0f) {
+        qw = std::sqrt(std::max(0.0f, 1.0f - qx * qx - qy * qy - qz * qz));
+    }
+
+    const float sqQx = 2.0f * qx * qx;
+    const float sqQy = 2.0f * qy * qy;
+    const float sqQz = 2.0f * qz * qz;
+    const float qxQy = 2.0f * qx * qy;
+    const float qzQw = 2.0f * qz * qw;
+    const float qxQz = 2.0f * qx * qz;
+    const float qyQw = 2.0f * qy * qw;
+    const float qyQz = 2.0f * qy * qz;
+    const float qxQw = 2.0f * qx * qw;
+
+    // Matches AOSP sensorservice quatToMatrix + OrientationSensor conventions.
+    const float r00 = 1.0f - sqQy - sqQz;
+    const float r10 = qxQy + qzQw;
+    const float r20 = std::clamp(qxQz - qyQw, -1.0f, 1.0f);
+    const float r21 = qyQz + qxQw;
+    const float r22 = 1.0f - sqQx - sqQy;
+
+    constexpr float kRad2Deg = 180.0f / static_cast<float>(M_PI);
+    float azimuth = std::atan2(-r10, r00) * kRad2Deg;
+    if (azimuth < 0.0f) {
+        azimuth += 360.0f;
+    }
+    if (azimuth >= 360.0f) {
+        azimuth = 0.0f;
+    }
+
+    V2_1::Event out{};
+    out.timestamp = ev.timestamp;
+    out.sensorHandle = virtHandle;
+    out.sensorType = V2_1::SensorType::ORIENTATION;
+    out.u.vec3.x = azimuth;
+    out.u.vec3.y = std::atan2(-r21, r22) * kRad2Deg;
+    out.u.vec3.z = std::asin(r20) * kRad2Deg;
+    out.u.vec3.status = V1_0::SensorStatus::ACCURACY_HIGH;
+    return out;
+}
+
+struct VirtualLuxAodState {
+    std::mutex mutex;
+    bool valid = false;
+    int32_t aodHandle = -1;
+    V2_1::SensorType aodType = kAodSensorType;
+    bool aodIsWakeup = false;
+    int32_t virtHandle = -1;
+    bool aodClientEnabled = false;
+    bool luxAodEnabled = false;
+    bool aodClientBatched = false;
+    bool luxAodBatched = false;
+    int64_t aodClientPeriodNs = 0;
+    int64_t aodClientLatencyNs = 0;
+    int64_t luxAodPeriodNs = 0;
+    int64_t luxAodLatencyNs = 0;
+};
+
+VirtualLuxAodState sVirtualLuxAod;
+
+bool computeEffectiveAodBatch(const VirtualLuxAodState& s, int32_t pendingHandle,
+                              int64_t* periodNs, int64_t* latencyNs) {
+    bool found = false;
+    auto consider = [&](int64_t p, int64_t l) {
+        if (!found) {
+            *periodNs = p;
+            *latencyNs = l;
+            found = true;
+        } else {
+            *periodNs = std::min(*periodNs, p);
+            *latencyNs = std::min(*latencyNs, l);
+        }
+    };
+    if (s.aodClientBatched && (s.aodClientEnabled || pendingHandle == s.aodHandle)) {
+        consider(s.aodClientPeriodNs, s.aodClientLatencyNs);
+    }
+    if (s.luxAodBatched && (s.luxAodEnabled || pendingHandle == s.virtHandle)) {
+        consider(s.luxAodPeriodNs, s.luxAodLatencyNs);
+    }
+    return found;
+}
+
+bool aodToLuxAodEvent(const V2_1::Event& ev, int32_t virtHandle, V2_1::Event* outEvent) {
+    const int bucket = static_cast<int>(std::lround(ev.u.data[0]));
+    float value = 0.0f;
+    if (bucket == 4) {
+        value = 1.0f;
+    } else if (bucket == 3 || bucket == 5) {
+        value = 0.0f;
+    } else {
+        return false;
+    }
+
+    V2_1::Event out{};
+    out.timestamp = ev.timestamp;
+    out.sensorHandle = virtHandle;
+    out.sensorType = kLuxAodSensorType;
+    std::fill(out.u.data.data(), out.u.data.data() + out.u.data.size(), 0.0f);
+    out.u.data[0] = value;
+    *outEvent = out;
+    return true;
+}
 
 /**
  * Set the subhal index as first byte of sensor handle and return this modified version.
@@ -179,6 +332,108 @@ Return<Result> HalProxy::setOperationMode(OperationMode mode) {
 }
 
 Return<Result> HalProxy::activate(int32_t sensorHandle, bool enabled) {
+    bool handled = false;
+    bool isVirt = false;
+    int32_t rotvHandle = -1;
+    bool prevRotvClient = false;
+    bool prevOrient = false;
+    bool needToggle = false;
+    bool targetActive = false;
+    bool needBatch = false;
+    int64_t effPeriodNs = 0;
+    int64_t effLatencyNs = 0;
+    {
+        std::lock_guard<std::mutex> lock(sVirtualOrientation.mutex);
+        if (sVirtualOrientation.valid &&
+            (sensorHandle == sVirtualOrientation.virtHandle ||
+             sensorHandle == sVirtualOrientation.rotvHandle)) {
+            handled = true;
+            isVirt = (sensorHandle == sVirtualOrientation.virtHandle);
+            rotvHandle = sVirtualOrientation.rotvHandle;
+            prevRotvClient = sVirtualOrientation.rotvClientEnabled;
+            prevOrient = sVirtualOrientation.orientEnabled;
+
+            const bool wasActive = prevRotvClient || prevOrient;
+            if (isVirt) {
+                sVirtualOrientation.orientEnabled = enabled;
+            } else {
+                sVirtualOrientation.rotvClientEnabled = enabled;
+            }
+            targetActive =
+                    sVirtualOrientation.rotvClientEnabled || sVirtualOrientation.orientEnabled;
+            needToggle = (wasActive != targetActive);
+            if (targetActive &&
+                computeEffectiveRotvBatch(sVirtualOrientation, -1, &effPeriodNs, &effLatencyNs)) {
+                needBatch = true;
+            }
+        }
+    }
+
+    if (handled) {
+        auto subHal = getSubHalForSensorHandle(rotvHandle);
+        const int32_t rawRotvHandle = clearSubHalIndex(rotvHandle);
+        if (needBatch) {
+            subHal->batch(rawRotvHandle, effPeriodNs, effLatencyNs);
+        }
+        Result res = Result::OK;
+        if (needToggle) {
+            res = subHal->activate(rawRotvHandle, targetActive);
+            if (res != Result::OK) {
+                std::lock_guard<std::mutex> lock(sVirtualOrientation.mutex);
+                sVirtualOrientation.rotvClientEnabled = prevRotvClient;
+                sVirtualOrientation.orientEnabled = prevOrient;
+            }
+        }
+        return res;
+    }
+
+    int32_t aodHandle = -1;
+    bool prevAodClient = false;
+    bool prevLuxAod = false;
+    {
+        std::lock_guard<std::mutex> lock(sVirtualLuxAod.mutex);
+        if (sVirtualLuxAod.valid &&
+            (sensorHandle == sVirtualLuxAod.virtHandle ||
+             sensorHandle == sVirtualLuxAod.aodHandle)) {
+            handled = true;
+            isVirt = (sensorHandle == sVirtualLuxAod.virtHandle);
+            aodHandle = sVirtualLuxAod.aodHandle;
+            prevAodClient = sVirtualLuxAod.aodClientEnabled;
+            prevLuxAod = sVirtualLuxAod.luxAodEnabled;
+
+            const bool wasActive = prevAodClient || prevLuxAod;
+            if (isVirt) {
+                sVirtualLuxAod.luxAodEnabled = enabled;
+            } else {
+                sVirtualLuxAod.aodClientEnabled = enabled;
+            }
+            targetActive = sVirtualLuxAod.aodClientEnabled || sVirtualLuxAod.luxAodEnabled;
+            needToggle = (wasActive != targetActive);
+            if (targetActive &&
+                computeEffectiveAodBatch(sVirtualLuxAod, -1, &effPeriodNs, &effLatencyNs)) {
+                needBatch = true;
+            }
+        }
+    }
+
+    if (handled) {
+        auto subHal = getSubHalForSensorHandle(aodHandle);
+        const int32_t rawAodHandle = clearSubHalIndex(aodHandle);
+        if (needBatch) {
+            subHal->batch(rawAodHandle, effPeriodNs, effLatencyNs);
+        }
+        Result res = Result::OK;
+        if (needToggle) {
+            res = subHal->activate(rawAodHandle, targetActive);
+            if (res != Result::OK) {
+                std::lock_guard<std::mutex> lock(sVirtualLuxAod.mutex);
+                sVirtualLuxAod.aodClientEnabled = prevAodClient;
+                sVirtualLuxAod.luxAodEnabled = prevLuxAod;
+            }
+        }
+        return res;
+    }
+
     if (!isSubHalIndexValid(sensorHandle)) {
         return Result::BAD_VALUE;
     }
@@ -242,6 +497,28 @@ Return<Result> HalProxy::initializeCommon(
     // So that the pending write events queue can be cleared safely and when we start threads
     // again we do not get new events until after initialize resets the subhals.
     disableAllSensors();
+    {
+        std::lock_guard<std::mutex> lock(sVirtualOrientation.mutex);
+        sVirtualOrientation.rotvClientEnabled = false;
+        sVirtualOrientation.orientEnabled = false;
+        sVirtualOrientation.rotvClientBatched = false;
+        sVirtualOrientation.orientBatched = false;
+        sVirtualOrientation.rotvClientPeriodNs = 0;
+        sVirtualOrientation.rotvClientLatencyNs = 0;
+        sVirtualOrientation.orientPeriodNs = 0;
+        sVirtualOrientation.orientLatencyNs = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(sVirtualLuxAod.mutex);
+        sVirtualLuxAod.aodClientEnabled = false;
+        sVirtualLuxAod.luxAodEnabled = false;
+        sVirtualLuxAod.aodClientBatched = false;
+        sVirtualLuxAod.luxAodBatched = false;
+        sVirtualLuxAod.aodClientPeriodNs = 0;
+        sVirtualLuxAod.aodClientLatencyNs = 0;
+        sVirtualLuxAod.luxAodPeriodNs = 0;
+        sVirtualLuxAod.luxAodLatencyNs = 0;
+    }
 
     // Clears the queue if any events were pending write before.
     mPendingWriteEventsQueue = std::queue<std::pair<std::vector<V2_1::Event>, size_t>>();
@@ -296,6 +573,62 @@ Return<Result> HalProxy::initializeCommon(
 
 Return<Result> HalProxy::batch(int32_t sensorHandle, int64_t samplingPeriodNs,
                                int64_t maxReportLatencyNs) {
+    bool handled = false;
+    int32_t rotvHandle = -1;
+    int64_t effPeriodNs = samplingPeriodNs;
+    int64_t effLatencyNs = maxReportLatencyNs;
+    {
+        std::lock_guard<std::mutex> lock(sVirtualOrientation.mutex);
+        if (sVirtualOrientation.valid &&
+            (sensorHandle == sVirtualOrientation.virtHandle ||
+             sensorHandle == sVirtualOrientation.rotvHandle)) {
+            handled = true;
+            rotvHandle = sVirtualOrientation.rotvHandle;
+            if (sensorHandle == sVirtualOrientation.virtHandle) {
+                sVirtualOrientation.orientBatched = true;
+                sVirtualOrientation.orientPeriodNs = samplingPeriodNs;
+                sVirtualOrientation.orientLatencyNs = maxReportLatencyNs;
+            } else {
+                sVirtualOrientation.rotvClientBatched = true;
+                sVirtualOrientation.rotvClientPeriodNs = samplingPeriodNs;
+                sVirtualOrientation.rotvClientLatencyNs = maxReportLatencyNs;
+            }
+            computeEffectiveRotvBatch(sVirtualOrientation, sensorHandle, &effPeriodNs,
+                                      &effLatencyNs);
+        }
+    }
+
+    if (handled) {
+        return getSubHalForSensorHandle(rotvHandle)
+                ->batch(clearSubHalIndex(rotvHandle), effPeriodNs, effLatencyNs);
+    }
+
+    int32_t aodHandle = -1;
+    {
+        std::lock_guard<std::mutex> lock(sVirtualLuxAod.mutex);
+        if (sVirtualLuxAod.valid &&
+            (sensorHandle == sVirtualLuxAod.virtHandle ||
+             sensorHandle == sVirtualLuxAod.aodHandle)) {
+            handled = true;
+            aodHandle = sVirtualLuxAod.aodHandle;
+            if (sensorHandle == sVirtualLuxAod.virtHandle) {
+                sVirtualLuxAod.luxAodBatched = true;
+                sVirtualLuxAod.luxAodPeriodNs = samplingPeriodNs;
+                sVirtualLuxAod.luxAodLatencyNs = maxReportLatencyNs;
+            } else {
+                sVirtualLuxAod.aodClientBatched = true;
+                sVirtualLuxAod.aodClientPeriodNs = samplingPeriodNs;
+                sVirtualLuxAod.aodClientLatencyNs = maxReportLatencyNs;
+            }
+            computeEffectiveAodBatch(sVirtualLuxAod, sensorHandle, &effPeriodNs, &effLatencyNs);
+        }
+    }
+
+    if (handled) {
+        return getSubHalForSensorHandle(aodHandle)
+                ->batch(clearSubHalIndex(aodHandle), effPeriodNs, effLatencyNs);
+    }
+
     if (!isSubHalIndexValid(sensorHandle)) {
         return Result::BAD_VALUE;
     }
@@ -304,6 +637,38 @@ Return<Result> HalProxy::batch(int32_t sensorHandle, int64_t samplingPeriodNs,
 }
 
 Return<Result> HalProxy::flush(int32_t sensorHandle) {
+    bool isVirt = false;
+    bool orientEnabled = false;
+    {
+        std::lock_guard<std::mutex> lock(sVirtualOrientation.mutex);
+        if (sVirtualOrientation.valid && sensorHandle == sVirtualOrientation.virtHandle) {
+            isVirt = true;
+            orientEnabled = sVirtualOrientation.orientEnabled;
+        }
+    }
+    if (!isVirt) {
+        std::lock_guard<std::mutex> lock(sVirtualLuxAod.mutex);
+        if (sVirtualLuxAod.valid && sensorHandle == sVirtualLuxAod.virtHandle) {
+            isVirt = true;
+            orientEnabled = sVirtualLuxAod.luxAodEnabled;
+        }
+    }
+    if (isVirt) {
+        if (!orientEnabled) {
+            return Result::BAD_VALUE;
+        }
+        if (!areThreadsRunning() || !mEventQueue || !mEventQueueFlag) {
+            return Result::INVALID_OPERATION;
+        }
+        Event flushEvent{};
+        flushEvent.sensorHandle = sensorHandle;
+        flushEvent.sensorType = SensorType::META_DATA;
+        flushEvent.u.meta.what = V1_0::MetaDataEventType::META_DATA_FLUSH_COMPLETE;
+        HalProxyCallbackBase cb(this, this, 0);
+        postEventsToMessageQueue({flushEvent}, 0, cb.createScopedWakelock(false));
+        return Result::OK;
+    }
+
     if (!isSubHalIndexValid(sensorHandle)) {
         return Result::BAD_VALUE;
     }
@@ -360,6 +725,8 @@ Return<void> HalProxy::configDirectReport(int32_t sensorHandle, int32_t channelH
     if (mDirectChannelSubHal == nullptr) {
         _hidl_cb(Result::INVALID_OPERATION, -1 /* reportToken */);
     } else if (sensorHandle == -1 && rate != RateLevel::STOP) {
+        _hidl_cb(Result::BAD_VALUE, -1 /* reportToken */);
+    } else if (sensorHandle != -1 && !isSubHalIndexValid(sensorHandle)) {
         _hidl_cb(Result::BAD_VALUE, -1 /* reportToken */);
     } else {
         // -1 denotes all sensors should be disabled
@@ -530,6 +897,102 @@ void HalProxy::initializeSensorList() {
                   mSubHalList[subHalIndex]->getName().c_str());
         }
     }
+
+    bool hasOrientation = false;
+    const SensorInfo* rotv = nullptr;
+    for (const auto& entry : mSensors) {
+        const SensorInfo& s = entry.second;
+        if (s.flags & V1_0::SensorFlagBits::WAKE_UP) {
+            continue;
+        }
+        if (s.type == SensorType::ORIENTATION) {
+            hasOrientation = true;
+            break;
+        }
+        if (rotv == nullptr && s.type == SensorType::ROTATION_VECTOR) {
+            rotv = &s;
+        }
+    }
+
+    if (!hasOrientation && rotv != nullptr) {
+        int32_t virtHandle = kVirtualOrientationBaseHandle;
+        while (mSensors.count(virtHandle) != 0 || isSubHalIndexValid(virtHandle)) {
+            ++virtHandle;
+        }
+        SensorInfo virtOrient{};
+        virtOrient.sensorHandle = virtHandle;
+        virtOrient.name = "Orientation Sensor";
+        virtOrient.vendor = "Xiaomi";
+        virtOrient.version = 1;
+        virtOrient.type = SensorType::ORIENTATION;
+        virtOrient.typeAsString = "android.sensor.orientation";
+        virtOrient.maxRange = 360.0f;
+        virtOrient.resolution = 1.0f / 256.0f;
+        virtOrient.power = rotv->power;
+        virtOrient.minDelay = rotv->minDelay;
+        virtOrient.fifoReservedEventCount = 0;
+        virtOrient.fifoMaxEventCount = 0;
+        virtOrient.requiredPermission = "";
+        virtOrient.maxDelay = rotv->maxDelay;
+        virtOrient.flags = 0;
+        mSensors[virtHandle] = virtOrient;
+
+        std::lock_guard<std::mutex> lock(sVirtualOrientation.mutex);
+        sVirtualOrientation.valid = true;
+        sVirtualOrientation.rotvHandle = rotv->sensorHandle;
+        sVirtualOrientation.virtHandle = virtHandle;
+    }
+
+    bool hasLuxAod = false;
+    const SensorInfo* aod = nullptr;
+    for (const auto& entry : mSensors) {
+        const SensorInfo& s = entry.second;
+        if (s.type == kLuxAodSensorType) {
+            hasLuxAod = true;
+            break;
+        }
+        if (aod == nullptr &&
+            (s.typeAsString == "xiaomi.sensor.aod" || s.type == kAodSensorType)) {
+            aod = &s;
+        }
+    }
+
+    if (!hasLuxAod && aod != nullptr) {
+        const int32_t aodHandle = aod->sensorHandle;
+        const V2_1::SensorType aodType = aod->type;
+        const bool aodIsWakeup = (aod->flags & V1_0::SensorFlagBits::WAKE_UP) != 0;
+        const float aodPower = aod->power;
+
+        int32_t virtHandle = kVirtualLuxAodBaseHandle;
+        while (mSensors.count(virtHandle) != 0 || isSubHalIndexValid(virtHandle)) {
+            ++virtHandle;
+        }
+        SensorInfo virtLuxAod{};
+        virtLuxAod.sensorHandle = virtHandle;
+        virtLuxAod.name = "Oplus Lux AOD Sensor";
+        virtLuxAod.vendor = "Xiaomi";
+        virtLuxAod.version = 1;
+        virtLuxAod.type = kLuxAodSensorType;
+        virtLuxAod.typeAsString = "qti.sensor.lux_aod";
+        virtLuxAod.maxRange = 1.0f;
+        virtLuxAod.resolution = 1.0f;
+        virtLuxAod.power = aodPower;
+        virtLuxAod.minDelay = 0;
+        virtLuxAod.fifoReservedEventCount = 0;
+        virtLuxAod.fifoMaxEventCount = 0;
+        virtLuxAod.requiredPermission = "";
+        virtLuxAod.maxDelay = 0;
+        virtLuxAod.flags = static_cast<uint32_t>(V1_0::SensorFlagBits::WAKE_UP |
+                                                 V1_0::SensorFlagBits::ON_CHANGE_MODE);
+        mSensors[virtHandle] = virtLuxAod;
+
+        std::lock_guard<std::mutex> lock(sVirtualLuxAod.mutex);
+        sVirtualLuxAod.valid = true;
+        sVirtualLuxAod.aodHandle = aodHandle;
+        sVirtualLuxAod.aodType = aodType;
+        sVirtualLuxAod.aodIsWakeup = aodIsWakeup;
+        sVirtualLuxAod.virtHandle = virtHandle;
+    }
 }
 
 void* HalProxy::getHandleForSubHalSharedObject(const std::string& filename) {
@@ -686,15 +1149,114 @@ void HalProxy::resetSharedWakelock() {
 
 void HalProxy::postEventsToMessageQueue(const std::vector<Event>& events, size_t numWakeupEvents,
                                         V2_0::implementation::ScopedWakelock wakelock) {
+    bool virtValid = false;
+    bool rotvClientEnabled = false;
+    bool orientEnabled = false;
+    int32_t rotvHandle = -1;
+    int32_t virtHandle = -1;
+    {
+        std::lock_guard<std::mutex> lock(sVirtualOrientation.mutex);
+        virtValid = sVirtualOrientation.valid;
+        rotvClientEnabled = sVirtualOrientation.rotvClientEnabled;
+        orientEnabled = sVirtualOrientation.orientEnabled;
+        rotvHandle = sVirtualOrientation.rotvHandle;
+        virtHandle = sVirtualOrientation.virtHandle;
+    }
+
+    std::vector<Event> rewritten;
+    const std::vector<Event>* eventsPtr = &events;
+    if (virtValid && (orientEnabled || !rotvClientEnabled)) {
+        bool hasRotv = false;
+        for (const Event& ev : events) {
+            if (ev.sensorHandle == rotvHandle && ev.sensorType == SensorType::ROTATION_VECTOR) {
+                hasRotv = true;
+                break;
+            }
+        }
+        if (hasRotv) {
+            rewritten.reserve(events.size());
+            for (const Event& ev : events) {
+                if (ev.sensorHandle == rotvHandle && ev.sensorType == SensorType::ROTATION_VECTOR) {
+                    if (orientEnabled) {
+                        rewritten.push_back(rotvToOrientationEvent(ev, virtHandle));
+                    }
+                    if (rotvClientEnabled) {
+                        rewritten.push_back(ev);
+                    }
+                } else {
+                    rewritten.push_back(ev);
+                }
+            }
+            if (rewritten.empty()) {
+                return;
+            }
+            eventsPtr = &rewritten;
+        }
+    }
+    bool luxValid = false;
+    bool aodClientEnabled = false;
+    bool luxAodEnabled = false;
+    bool aodIsWakeup = false;
+    int32_t aodHandle = -1;
+    V2_1::SensorType aodType = kAodSensorType;
+    int32_t luxVirtHandle = -1;
+    {
+        std::lock_guard<std::mutex> lock(sVirtualLuxAod.mutex);
+        luxValid = sVirtualLuxAod.valid;
+        aodClientEnabled = sVirtualLuxAod.aodClientEnabled;
+        luxAodEnabled = sVirtualLuxAod.luxAodEnabled;
+        aodIsWakeup = sVirtualLuxAod.aodIsWakeup;
+        aodHandle = sVirtualLuxAod.aodHandle;
+        aodType = sVirtualLuxAod.aodType;
+        luxVirtHandle = sVirtualLuxAod.virtHandle;
+    }
+
+    std::vector<Event> luxRewritten;
+    if (luxValid && (luxAodEnabled || !aodClientEnabled)) {
+        bool hasAod = false;
+        for (const Event& ev : *eventsPtr) {
+            if (ev.sensorHandle == aodHandle && ev.sensorType == aodType) {
+                hasAod = true;
+                break;
+            }
+        }
+        if (hasAod) {
+            luxRewritten.reserve(eventsPtr->size());
+            for (const Event& ev : *eventsPtr) {
+                if (ev.sensorHandle == aodHandle && ev.sensorType == aodType) {
+                    if (luxAodEnabled) {
+                        V2_1::Event luxEv{};
+                        if (aodToLuxAodEvent(ev, luxVirtHandle, &luxEv)) {
+                            luxRewritten.push_back(luxEv);
+                            ++numWakeupEvents;
+                        }
+                    }
+                    if (aodClientEnabled) {
+                        luxRewritten.push_back(ev);
+                    } else if (aodIsWakeup && numWakeupEvents > 0) {
+                        --numWakeupEvents;
+                    }
+                } else {
+                    luxRewritten.push_back(ev);
+                }
+            }
+            if (luxRewritten.empty()) {
+                return;
+            }
+            eventsPtr = &luxRewritten;
+        }
+    }
+    const std::vector<Event>& postEvents = *eventsPtr;
+
     size_t numToWrite = 0;
     std::lock_guard<std::mutex> lock(mEventQueueWriteMutex);
-    if (wakelock.isLocked()) {
+    if (numWakeupEvents > 0) {
         incrementRefCountAndMaybeAcquireWakelock(numWakeupEvents);
     }
     if (mPendingWriteEventsQueue.empty()) {
-        numToWrite = std::min(events.size(), mEventQueue->availableToWrite());
+        numToWrite = std::min(postEvents.size(), mEventQueue->availableToWrite());
         if (numToWrite > 0) {
-            if (mEventQueue->write(events.data(), numToWrite)) {
+            if (mEventQueue->write(postEvents.data(), numToWrite)) {
                 // TODO(b/143302327): While loop if mEventQueue->avaiableToWrite > 0 to possibly fit
                 // in more writes immediately
                 mEventQueueFlag->wake(static_cast<uint32_t>(EventQueueFlagBits::READ_AND_PROCESS));
@@ -703,10 +1265,10 @@ void HalProxy::postEventsToMessageQueue(const std::vector<Event>& events, size_t
             }
         }
     }
-    size_t numLeft = events.size() - numToWrite;
-    if (numToWrite < events.size() &&
+    size_t numLeft = postEvents.size() - numToWrite;
+    if (numToWrite < postEvents.size() &&
         mSizePendingWriteEventsQueue + numLeft <= kMaxSizePendingWriteEventsQueue) {
-        std::vector<Event> eventsLeft(events.begin() + numToWrite, events.end());
+        std::vector<Event> eventsLeft(postEvents.begin() + numToWrite, postEvents.end());
         mPendingWriteEventsQueue.push({eventsLeft, numWakeupEvents});
         mSizePendingWriteEventsQueue += numLeft;
         mMostEventsObservedPendingWriteEventsQueue =

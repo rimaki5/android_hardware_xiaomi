@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include <aidl/android/hardware/biometrics/common/BnCancellationSignal.h>
 
 #include "Session.h"
@@ -15,11 +17,11 @@ namespace aidl::android::hardware::biometrics::fingerprint {
 class CancellationSignal
     : public ::aidl::android::hardware::biometrics::common::BnCancellationSignal {
   public:
-    CancellationSignal(Session* session);
+    CancellationSignal(std::weak_ptr<Session> session);
     ndk::ScopedAStatus cancel() override;
 
   private:
-    Session* mSession;
+    std::weak_ptr<Session> mSession;
 };
 
 }  // namespace aidl::android::hardware::biometrics::fingerprint

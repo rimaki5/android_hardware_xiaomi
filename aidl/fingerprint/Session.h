@@ -7,6 +7,14 @@
 #pragma once
 #define LOG_TAG "android.hardware.biometrics.fingerprint-service.xiaomi"
 
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <queue>
+#include <thread>
+#include <vector>
+
 #include <aidl/android/hardware/biometrics/fingerprint/BnSession.h>
 #include <aidl/android/hardware/biometrics/fingerprint/ISessionCallback.h>
 #include <android/log.h>
@@ -33,7 +41,8 @@ void onClientDeath(void* cookie);
 class Session : public BnSession {
   public:
     Session(fingerprint_device_t* device, UdfpsHandler* udfpsHandler, int userId,
-            std::shared_ptr<ISessionCallback> cb, LockoutTracker lockoutTracker);
+            std::shared_ptr<ISessionCallback> cb, LockoutTracker& lockoutTracker);
+    ~Session();
     ndk::ScopedAStatus generateChallenge() override;
     ndk::ScopedAStatus revokeChallenge(int64_t challenge) override;
     ndk::ScopedAStatus enroll(const HardwareAuthToken& hat,
@@ -71,8 +80,8 @@ class Session : public BnSession {
 
   private:
     fingerprint_device_t* mDevice;
-    LockoutTracker mLockoutTracker;
-    bool mClosed = false;
+    LockoutTracker& mLockoutTracker;
+    std::atomic<bool> mClosed{false};
 
     // static ndk::ScopedAStatus ErrorFilter(int32_t error);
     static Error VendorErrorFilter(int32_t error, int32_t* vendorCode);
@@ -81,11 +90,30 @@ class Session : public BnSession {
     bool checkSensorLockout();
     void clearLockout(bool clearAttemptCounter);
     void startLockoutTimer(int64_t timeout);
-    void lockoutTimerExpired();
+    void scheduleCallback(std::function<void()> cb);
+    void workerLoop();
 
     // lockout timer
+    std::mutex mLockoutMutex;
+    std::condition_variable mLockoutCv;
+    std::thread mLockoutTimerThread;
     bool mIsLockoutTimerStarted = false;
     bool mIsLockoutTimerAborted = false;
+
+    // callback worker thread
+    std::mutex mTaskMutex;
+    std::condition_variable mTaskCv;
+    std::queue<std::function<void()>> mTasks;
+    bool mStopWorker = false;
+    std::thread mWorkerThread;
+
+    // per-session enumeration accumulator
+    std::mutex mEnumerateMutex;
+    std::vector<int32_t> mEnumeratedEnrollments;
+
+    // per-enrollment progress scaling
+    std::mutex mEnrollMutex;
+    int32_t mEnrollInitialRemaining = 0;
 
     // The user ID for which this session was created.
     int32_t mUserId;

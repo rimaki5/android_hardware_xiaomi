@@ -10,19 +10,23 @@
 
 #include <hardware/hw_auth_token.h>
 
+#include <algorithm>
 #include <endian.h>
 
 namespace aidl::android::hardware::biometrics::fingerprint {
 
 inline void translate(const ::aidl::android::hardware::keymaster::HardwareAuthToken& authToken,
                       hw_auth_token_t& hat) {
+    hat = {};
+    hat.version = HW_AUTH_TOKEN_VERSION;
     hat.challenge = authToken.challenge;
     hat.user_id = authToken.userId;
     hat.authenticator_id = authToken.authenticatorId;
     // these are in host order: translate to network order
     hat.authenticator_type = htobe32(static_cast<uint32_t>(authToken.authenticatorType));
     hat.timestamp = htobe64(authToken.timestamp.milliSeconds);
-    std::copy(authToken.mac.begin(), authToken.mac.end(), hat.hmac);
+    const size_t macLen = std::min(authToken.mac.size(), sizeof(hat.hmac));
+    std::copy_n(authToken.mac.begin(), macLen, hat.hmac);
 }
 
 inline void translate(const hw_auth_token_t& hat,

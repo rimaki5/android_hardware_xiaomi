@@ -13,31 +13,108 @@
 
 namespace aidl::android::hardware::biometrics::fingerprint {
 
+namespace {
+struct DeathCookie {
+    std::weak_ptr<Session> session;
+};
+
+void onClientUnlinked(void* cookie) {
+    delete static_cast<DeathCookie*>(cookie);
+}
+}  // namespace
+
 void onClientDeath(void* cookie) {
     ALOGI("FingerprintService has died");
-    Session* session = static_cast<Session*>(cookie);
-    if (session && !session->isClosed()) {
+    auto* deathCookie = static_cast<DeathCookie*>(cookie);
+    if (!deathCookie) {
+        return;
+    }
+    if (auto session = deathCookie->session.lock(); session && !session->isClosed()) {
         session->close();
     }
 }
 
 Session::Session(fingerprint_device_t* device, UdfpsHandler* udfpsHandler, int userId,
-                 std::shared_ptr<ISessionCallback> cb, LockoutTracker lockoutTracker)
+                 std::shared_ptr<ISessionCallback> cb, LockoutTracker& lockoutTracker)
     : mDevice(device),
       mLockoutTracker(lockoutTracker),
       mUserId(userId),
       mCb(cb),
       mUdfpsHandler(udfpsHandler) {
     mDeathRecipient = AIBinder_DeathRecipient_new(onClientDeath);
+    AIBinder_DeathRecipient_setOnUnlinked(mDeathRecipient, onClientUnlinked);
+    mWorkerThread = std::thread(&Session::workerLoop, this);
 
-    auto path = std::format("/data/vendor_de/{}/fpdata/", userId);
-    mDevice->set_active_group(mDevice, mUserId, path.c_str());
+    if (mDevice) {
+        auto path = std::format("/data/vendor_de/{}/fpdata/", userId);
+        mDevice->set_active_group(mDevice, mUserId, path.c_str());
+    }
+}
+
+Session::~Session() {
+    {
+        std::lock_guard<std::mutex> lock(mLockoutMutex);
+        mIsLockoutTimerAborted = true;
+    }
+    mLockoutCv.notify_all();
+    if (mLockoutTimerThread.joinable()) {
+        mLockoutTimerThread.join();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mTaskMutex);
+        mStopWorker = true;
+    }
+    mTaskCv.notify_all();
+    if (mWorkerThread.joinable()) {
+        mWorkerThread.join();
+    }
+
+    if (mDeathRecipient) {
+        AIBinder_DeathRecipient_delete(mDeathRecipient);
+        mDeathRecipient = nullptr;
+    }
+}
+
+void Session::scheduleCallback(std::function<void()> cb) {
+    {
+        std::lock_guard<std::mutex> lock(mTaskMutex);
+        if (mStopWorker) {
+            return;
+        }
+        mTasks.push(std::move(cb));
+    }
+    mTaskCv.notify_one();
+}
+
+void Session::workerLoop() {
+    while (true) {
+        std::function<void()> task;
+        {
+            std::unique_lock<std::mutex> lock(mTaskMutex);
+            mTaskCv.wait(lock, [this]() { return !mTasks.empty() || mStopWorker; });
+            if (mTasks.empty() && mStopWorker) {
+                return;
+            }
+            task = std::move(mTasks.front());
+            mTasks.pop();
+        }
+        if (task) {
+            task();
+        }
+    }
 }
 
 ndk::ScopedAStatus Session::generateChallenge() {
+    if (!mDevice) {
+        auto cb = mCb;
+        scheduleCallback([cb]() { cb->onError(Error::HW_UNAVAILABLE, 0); });
+        return ndk::ScopedAStatus::ok();
+    }
 #ifndef IMPL_V2
     uint64_t challenge = mDevice->pre_enroll(mDevice);
-    mCb->onChallengeGenerated(challenge);
+    auto cb = mCb;
+    scheduleCallback([cb, challenge]() { cb->onChallengeGenerated(challenge); });
 #else
     uint64_t challenge = mDevice->generate_challenge(mDevice);
 #endif
@@ -48,10 +125,16 @@ ndk::ScopedAStatus Session::generateChallenge() {
 
 ndk::ScopedAStatus Session::revokeChallenge(int64_t challenge) {
     ALOGI("revokeChallenge: %ld", challenge);
+    if (!mDevice) {
+        auto cb = mCb;
+        scheduleCallback([cb]() { cb->onError(Error::HW_UNAVAILABLE, 0); });
+        return ndk::ScopedAStatus::ok();
+    }
 
 #ifndef IMPL_V2
     mDevice->post_enroll(mDevice);
-    mCb->onChallengeRevoked(challenge);
+    auto cb = mCb;
+    scheduleCallback([cb, challenge]() { cb->onChallengeRevoked(challenge); });
 #else
     mDevice->revoke_challenge(mDevice, challenge);
 #endif
@@ -61,7 +144,18 @@ ndk::ScopedAStatus Session::revokeChallenge(int64_t challenge) {
 
 ndk::ScopedAStatus Session::enroll(const HardwareAuthToken& hat,
                                    std::shared_ptr<ICancellationSignal>* out) {
-    hw_auth_token_t authToken;
+    *out = SharedRefBase::make<CancellationSignal>(ref<Session>());
+    if (!mDevice) {
+        auto cb = mCb;
+        scheduleCallback([cb]() { cb->onError(Error::HW_UNAVAILABLE, 0); });
+        return ndk::ScopedAStatus::ok();
+    }
+    mClosed.store(false);
+    {
+        std::lock_guard<std::mutex> lock(mEnrollMutex);
+        mEnrollInitialRemaining = 0;
+    }
+    hw_auth_token_t authToken = {};
     translate(hat, authToken);
 #ifndef IMPL_V2
     int error = mDevice->enroll(mDevice, &authToken, mUserId, 60);
@@ -70,16 +164,25 @@ ndk::ScopedAStatus Session::enroll(const HardwareAuthToken& hat,
 #endif
     if (error) {
         ALOGE("enroll failed: %d", error);
-        mCb->onError(Error::UNABLE_TO_PROCESS, error);
+        auto cb = mCb;
+        scheduleCallback([cb, error]() { cb->onError(Error::UNABLE_TO_PROCESS, error); });
     }
 
-    *out = SharedRefBase::make<CancellationSignal>(this);
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Session::authenticate(int64_t operationId,
                                          std::shared_ptr<ICancellationSignal>* out) {
-    checkSensorLockout();
+    *out = SharedRefBase::make<CancellationSignal>(ref<Session>());
+    if (!mDevice) {
+        auto cb = mCb;
+        scheduleCallback([cb]() { cb->onError(Error::HW_UNAVAILABLE, 0); });
+        return ndk::ScopedAStatus::ok();
+    }
+    mClosed.store(false);
+    if (checkSensorLockout()) {
+        return ndk::ScopedAStatus::ok();
+    }
 #ifndef IMPL_V2
     int error = mDevice->authenticate(mDevice, operationId, mUserId);
 #else
@@ -87,22 +190,33 @@ ndk::ScopedAStatus Session::authenticate(int64_t operationId,
 #endif
     if (error) {
         ALOGE("authenticate failed: %d", error);
-        mCb->onError(Error::UNABLE_TO_PROCESS, error);
+        auto cb = mCb;
+        scheduleCallback([cb, error]() { cb->onError(Error::UNABLE_TO_PROCESS, error); });
     }
 
-    *out = SharedRefBase::make<CancellationSignal>(this);
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Session::detectInteraction(std::shared_ptr<ICancellationSignal>* out) {
     ALOGD("Detect interaction is not supported");
-    mCb->onError(Error::UNABLE_TO_PROCESS, 0 /* vendorCode */);
+    auto cb = mCb;
+    scheduleCallback([cb]() { cb->onError(Error::UNABLE_TO_PROCESS, 0 /* vendorCode */); });
 
-    *out = SharedRefBase::make<CancellationSignal>(this);
+    *out = SharedRefBase::make<CancellationSignal>(ref<Session>());
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Session::enumerateEnrollments() {
+    if (!mDevice) {
+        auto cb = mCb;
+        scheduleCallback([cb]() { cb->onError(Error::HW_UNAVAILABLE, 0); });
+        return ndk::ScopedAStatus::ok();
+    }
+    mClosed.store(false);
+    {
+        std::lock_guard<std::mutex> lock(mEnumerateMutex);
+        mEnumeratedEnrollments.clear();
+    }
     int error = mDevice->enumerate(mDevice);
     if (error) {
         ALOGE("enumerate failed: %d", error);
@@ -113,37 +227,74 @@ ndk::ScopedAStatus Session::enumerateEnrollments() {
 
 ndk::ScopedAStatus Session::removeEnrollments(const std::vector<int32_t>& enrollmentIds) {
     ALOGI("removeEnrollments, size: %zu", enrollmentIds.size());
+    if (!mDevice) {
+        auto cb = mCb;
+        scheduleCallback([cb]() { cb->onEnrollmentsRemoved({}); });
+        return ndk::ScopedAStatus::ok();
+    }
+    mClosed.store(false);
 
 #ifndef IMPL_V2
+    if (enrollmentIds.empty()) {
+        auto cb = mCb;
+        scheduleCallback([cb]() { cb->onEnrollmentsRemoved({}); });
+        return ndk::ScopedAStatus::ok();
+    }
+    bool anySucceeded = false;
     for (int32_t fid : enrollmentIds) {
         int error = mDevice->remove(mDevice, mUserId, fid);
         if (error) {
             ALOGE("remove failed: %d", error);
+        } else {
+            anySucceeded = true;
         }
     }
+    if (!anySucceeded) {
+        auto cb = mCb;
+        scheduleCallback([cb]() { cb->onEnrollmentsRemoved({}); });
+    }
 #else
+    if (enrollmentIds.empty()) {
+        auto cb = mCb;
+        scheduleCallback([cb]() { cb->onEnrollmentsRemoved({}); });
+        return ndk::ScopedAStatus::ok();
+    }
     std::vector<uint32_t> fids(enrollmentIds.begin(), enrollmentIds.end());
     int error = mDevice->remove(mDevice, fids.data(), static_cast<uint32_t>(fids.size()));
     if (error) {
         ALOGE("Failed to remove enrollments: %d", error);
+        auto cb = mCb;
+        scheduleCallback([cb]() { cb->onEnrollmentsRemoved({}); });
     }
 #endif
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Session::getAuthenticatorId() {
+    if (!mDevice) {
+        auto cb = mCb;
+        scheduleCallback([cb]() { cb->onError(Error::HW_UNAVAILABLE, 0); });
+        return ndk::ScopedAStatus::ok();
+    }
     uint64_t auth_id = mDevice->get_authenticator_id(mDevice);
     ALOGI("getAuthenticatorId: %ld", auth_id);
 #ifndef IMPL_V2
-    mCb->onAuthenticatorIdRetrieved(auth_id);
+    auto cb = mCb;
+    scheduleCallback([cb, auth_id]() { cb->onAuthenticatorIdRetrieved(auth_id); });
 #endif
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Session::invalidateAuthenticatorId() {
+    if (!mDevice) {
+        auto cb = mCb;
+        scheduleCallback([cb]() { cb->onError(Error::HW_UNAVAILABLE, 0); });
+        return ndk::ScopedAStatus::ok();
+    }
 #ifndef IMPL_V2
     uint64_t auth_id = mDevice->get_authenticator_id(mDevice);
-    mCb->onAuthenticatorIdInvalidated(auth_id);
+    auto cb = mCb;
+    scheduleCallback([cb, auth_id]() { cb->onAuthenticatorIdInvalidated(auth_id); });
 #else
     uint64_t auth_id = mDevice->invalidate_authenticator_id(mDevice);
 #endif
@@ -153,17 +304,27 @@ ndk::ScopedAStatus Session::invalidateAuthenticatorId() {
 
 ndk::ScopedAStatus Session::resetLockout(const HardwareAuthToken& hat) {
 #ifdef IMPL_V2
-    hw_auth_token_t authToken;
-    translate(hat, authToken);
+    if (mDevice) {
+        hw_auth_token_t authToken = {};
+        translate(hat, authToken);
 
-    int resetResult = mDevice->reset_lockout(mDevice, &authToken);
-    if (resetResult != 0) {
-        ALOGE("Failed to reset lockout: %d", resetResult);
+        int resetResult = mDevice->reset_lockout(mDevice, &authToken);
+        if (resetResult != 0) {
+            ALOGE("Failed to reset lockout: %d", resetResult);
+        }
     }
+#else
+    (void)hat;
 #endif
 
+    {
+        std::lock_guard<std::mutex> lock(mLockoutMutex);
+        if (mIsLockoutTimerStarted) {
+            mIsLockoutTimerAborted = true;
+        }
+    }
+    mLockoutCv.notify_all();
     clearLockout(true);
-    if (mIsLockoutTimerStarted) mIsLockoutTimerAborted = true;
 
     return ndk::ScopedAStatus::ok();
 }
@@ -229,29 +390,53 @@ ndk::ScopedAStatus Session::setIgnoreDisplayTouches(bool /*shouldIgnore*/) {
 }
 
 ndk::ScopedAStatus Session::cancel() {
+    if (mClosed || !mDevice) {
+        return ndk::ScopedAStatus::ok();
+    }
+
     if (mUdfpsHandler) {
         mUdfpsHandler->cancel();
     }
 
     int ret = mDevice->cancel(mDevice);
 
-    if (ret == 0) {
-        mCb->onError(Error::CANCELED, 0 /* vendorCode */);
-        return ndk::ScopedAStatus::ok();
+    if (ret != 0) {
+        return ndk::ScopedAStatus::fromServiceSpecificError(ret);
     }
 
-    return ndk::ScopedAStatus::fromServiceSpecificError(ret);
+    // The legacy HAL reports FINGERPRINT_ERROR_CANCELED through its notify
+    // callback. Sending another callback here races that notification and can
+    // deliver an error after the framework has already destroyed the client.
+    return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Session::close() {
-    mClosed = true;
-    mCb->onSessionClosed();
-    AIBinder_DeathRecipient_delete(mDeathRecipient);
+    if (mClosed.exchange(true)) {
+        return ndk::ScopedAStatus::ok();
+    }
+    {
+        std::lock_guard<std::mutex> lock(mLockoutMutex);
+        mIsLockoutTimerAborted = true;
+    }
+    mLockoutCv.notify_all();
+    if (mUdfpsHandler) {
+        mUdfpsHandler->cancel();
+    }
+    if (mDevice) {
+        mDevice->cancel(mDevice);
+    }
+    auto cb = mCb;
+    scheduleCallback([cb]() { cb->onSessionClosed(); });
     return ndk::ScopedAStatus::ok();
 }
 
 binder_status_t Session::linkToDeath(AIBinder* binder) {
-    return AIBinder_linkToDeath(binder, mDeathRecipient, this);
+    auto* cookie = new DeathCookie{ref<Session>()};
+    binder_status_t status = AIBinder_linkToDeath(binder, mDeathRecipient, cookie);
+    if (status != STATUS_OK) {
+        delete cookie;
+    }
+    return status;
 }
 
 bool Session::isClosed() {
@@ -321,46 +506,81 @@ AcquiredInfo Session::VendorAcquiredFilter(int32_t info, int32_t* vendorCode) {
 }
 
 bool Session::checkSensorLockout() {
-    LockoutTracker::LockoutMode lockoutMode = mLockoutTracker.getMode();
+    LockoutTracker::LockoutMode lockoutMode;
+    int64_t timeLeft = 0;
+    {
+        std::lock_guard<std::mutex> lock(mLockoutMutex);
+        lockoutMode = mLockoutTracker.getMode();
+        if (lockoutMode == LockoutTracker::LockoutMode::kPermanent) {
+            mIsLockoutTimerAborted = true;
+        } else if (lockoutMode == LockoutTracker::LockoutMode::kTimed) {
+            timeLeft = mLockoutTracker.getLockoutTimeLeft();
+        }
+    }
+
     if (lockoutMode == LockoutTracker::LockoutMode::kPermanent) {
         ALOGE("Fail: lockout permanent");
-        mCb->onLockoutPermanent();
-        mIsLockoutTimerAborted = true;
+        mLockoutCv.notify_all();
+        auto cb = mCb;
+        scheduleCallback([cb]() { cb->onLockoutPermanent(); });
         return true;
     }
     if (lockoutMode == LockoutTracker::LockoutMode::kTimed) {
-        int64_t timeLeft = mLockoutTracker.getLockoutTimeLeft();
         ALOGE("Fail: lockout timed: %ld", timeLeft);
-        mCb->onLockoutTimed(timeLeft);
-        if (!mIsLockoutTimerStarted) startLockoutTimer(timeLeft);
+        auto cb = mCb;
+        scheduleCallback([cb, timeLeft]() { cb->onLockoutTimed(timeLeft); });
+        startLockoutTimer(timeLeft);
         return true;
     }
     return false;
 }
 
 void Session::clearLockout(bool clearAttemptCounter) {
-    mLockoutTracker.reset(clearAttemptCounter);
-    mCb->onLockoutCleared();
+    {
+        std::lock_guard<std::mutex> lock(mLockoutMutex);
+        mLockoutTracker.reset(clearAttemptCounter);
+    }
+    auto cb = mCb;
+    scheduleCallback([cb]() { cb->onLockoutCleared(); });
 }
 
 void Session::startLockoutTimer(int64_t timeout) {
-    std::function<void()> action = std::bind(&Session::lockoutTimerExpired, this);
-    std::thread([timeout, action]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
-        action();
-    }).detach();
-
-    mIsLockoutTimerStarted = true;
-}
-
-void Session::lockoutTimerExpired() {
-    if (!mIsLockoutTimerAborted) clearLockout(false);
-
-    mIsLockoutTimerStarted = false;
-    mIsLockoutTimerAborted = false;
+    std::thread oldThread;
+    {
+        std::lock_guard<std::mutex> lock(mLockoutMutex);
+        if (mIsLockoutTimerStarted) {
+            return;
+        }
+        oldThread = std::move(mLockoutTimerThread);
+        mIsLockoutTimerStarted = true;
+        mIsLockoutTimerAborted = false;
+        mLockoutTimerThread = std::thread([this, timeout]() {
+            std::unique_lock<std::mutex> lk(mLockoutMutex);
+            mLockoutCv.wait_for(lk, std::chrono::milliseconds(timeout),
+                                [this]() { return mIsLockoutTimerAborted; });
+            bool shouldClear = !mIsLockoutTimerAborted && !mClosed &&
+                               mLockoutTracker.getMode() == LockoutTracker::LockoutMode::kTimed;
+            if (shouldClear) {
+                mLockoutTracker.reset(false);
+            }
+            mIsLockoutTimerStarted = false;
+            mIsLockoutTimerAborted = false;
+            lk.unlock();
+            if (shouldClear) {
+                auto cb = mCb;
+                scheduleCallback([cb]() { cb->onLockoutCleared(); });
+            }
+        });
+    }
+    if (oldThread.joinable()) {
+        oldThread.join();
+    }
 }
 
 void Session::notify(const fingerprint_msg_t* msg) {
+    if (mClosed || msg == nullptr) {
+        return;
+    }
     // const uint64_t devId = reinterpret_cast<uint64_t>(mDevice);
     switch (msg->type) {
         case FINGERPRINT_ERROR: {
@@ -368,6 +588,9 @@ void Session::notify(const fingerprint_msg_t* msg) {
             Error result = VendorErrorFilter(msg->data.error, &vendorCode);
             ALOGD("onError(%hhd, %d)", result, vendorCode);
             mCb->onError(result, vendorCode);
+            if (msg->data.error == FINGERPRINT_ERROR_UNABLE_TO_REMOVE) {
+                mCb->onEnrollmentsRemoved({});
+            }
         } break;
         case FINGERPRINT_ACQUIRED: {
             int32_t vendorCode = 0;
@@ -380,20 +603,37 @@ void Session::notify(const fingerprint_msg_t* msg) {
             // don't process vendor messages further since frameworks try to disable
             // udfps display mode on vendor acquired messages but our sensors send a
             // vendor message during processing...
-            if (result != AcquiredInfo::VENDOR) {
+            if (!mUdfpsHandler || result != AcquiredInfo::VENDOR) {
                 mCb->onAcquired(result, vendorCode);
             }
         } break;
         case FINGERPRINT_TEMPLATE_ENROLLING: {
+            constexpr int32_t kMaxEnrollRemaining = 19;
+            int32_t rem = msg->data.enroll.samples_remaining;
+            if (rem > 0) {
+                std::lock_guard<std::mutex> lock(mEnrollMutex);
+                if (mEnrollInitialRemaining == 0) {
+                    mEnrollInitialRemaining = rem;
+                }
+                if (mEnrollInitialRemaining > kMaxEnrollRemaining) {
+                    rem = (rem * kMaxEnrollRemaining + mEnrollInitialRemaining - 1) /
+                          mEnrollInitialRemaining;
+                    if (rem <= 0) {
+                        rem = 1;
+                    }
+                }
+            } else {
+                std::lock_guard<std::mutex> lock(mEnrollMutex);
+                mEnrollInitialRemaining = 0;
+            }
 #ifndef IMPL_V2
-            ALOGD("onEnrollResult(fid=%d, gid=%d, rem=%d)", msg->data.enroll.finger.fid,
-                  msg->data.enroll.finger.gid, msg->data.enroll.samples_remaining);
+            ALOGD("onEnrollResult(fid=%d, gid=%d, rem=%d, scaled=%d)", msg->data.enroll.finger.fid,
+                  msg->data.enroll.finger.gid, msg->data.enroll.samples_remaining, rem);
 #else
-            ALOGD("onEnrollResult(fid=%d, rem=%d)", msg->data.enroll.finger.fid,
-                  msg->data.enroll.samples_remaining);
+            ALOGD("onEnrollResult(fid=%d, rem=%d, scaled=%d)", msg->data.enroll.finger.fid,
+                  msg->data.enroll.samples_remaining, rem);
 #endif
-            mCb->onEnrollmentProgress(msg->data.enroll.finger.fid,
-                                      msg->data.enroll.samples_remaining);
+            mCb->onEnrollmentProgress(msg->data.enroll.finger.fid, rem);
 
         } break;
         case FINGERPRINT_TEMPLATE_REMOVED: {
@@ -431,13 +671,19 @@ void Session::notify(const fingerprint_msg_t* msg) {
                     mUdfpsHandler->onAuthenticationSucceeded();
                 }
                 mCb->onAuthenticationSucceeded(msg->data.authenticated.finger.fid, authToken);
-                mLockoutTracker.reset(true);
+                {
+                    std::lock_guard<std::mutex> lock(mLockoutMutex);
+                    mLockoutTracker.reset(true);
+                }
             } else {
                 if (mUdfpsHandler) {
                     mUdfpsHandler->onAuthenticationFailed();
                 }
                 mCb->onAuthenticationFailed();
-                mLockoutTracker.addFailedAttempt();
+                {
+                    std::lock_guard<std::mutex> lock(mLockoutMutex);
+                    mLockoutTracker.addFailedAttempt();
+                }
                 checkSensorLockout();
             }
         } break;
@@ -445,11 +691,20 @@ void Session::notify(const fingerprint_msg_t* msg) {
 #ifndef IMPL_V2
             ALOGD("onEnumerate(fid=%d, gid=%d, rem=%d)", msg->data.enumerated.finger.fid,
                   msg->data.enumerated.finger.gid, msg->data.enumerated.remaining_templates);
-            static std::vector<int> enrollments;
-            enrollments.push_back(msg->data.enumerated.finger.fid);
-            if (msg->data.enumerated.remaining_templates == 0) {
+            std::vector<int32_t> enrollments;
+            bool done = false;
+            {
+                std::lock_guard<std::mutex> lock(mEnumerateMutex);
+                if (msg->data.enumerated.finger.fid != 0) {
+                    mEnumeratedEnrollments.push_back(msg->data.enumerated.finger.fid);
+                }
+                if (msg->data.enumerated.remaining_templates == 0) {
+                    enrollments.swap(mEnumeratedEnrollments);
+                    done = true;
+                }
+            }
+            if (done) {
                 mCb->onEnrollmentsEnumerated(enrollments);
-                enrollments.clear();
             }
 #else
             std::vector<int32_t> enrollments;
